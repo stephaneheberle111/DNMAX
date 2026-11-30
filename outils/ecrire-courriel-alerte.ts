@@ -22,18 +22,12 @@ const SORTES: Readonly<Record<string, Omit<Alerte, "detail">>> = {
       "Relancer l'atelier « Surveillance » pour vérifier que tout est rentré dans l'ordre.",
     ],
   },
-  "dependances-interface": {
-    titre: "Faille connue dans une bibliothèque de l'interface livrée avec DNMAX",
+  dependances: {
+    titre: "Nouvel avis de sécurité sur une bibliothèque de DNMAX, sans correctif automatique",
     quoiFaire: [
-      "Lire le détail : nom de la bibliothèque, gravité, lien vers l'avis.",
-      "Mettre la bibliothèque à jour et publier une version, ou, si la faille ne concerne pas l'usage qu'en fait DNMAX, l'ajouter à ALERTES_ADMISES (outils/audit-npm.ts) avec la raison.",
-    ],
-  },
-  "dependances-enveloppe": {
-    titre: "Faille connue dans une bibliothèque de l'enveloppe de bureau (Tauri, chiffrement, réseau)",
-    quoiFaire: [
-      "Lire le détail : nom de la bibliothèque, identifiant RUSTSEC, version corrigée.",
-      "Mettre la bibliothèque à jour (cargo update -p <nom> dans src-tauri/), relancer les tests et publier une version.",
+      "La mise à jour automatique n'a pas pu retirer cet avis : pas de version compatible corrigée, ou contrôles en échec.",
+      "Ouvrir le ticket cité dans le détail : il dit quoi lire et comment trancher (mettre à jour à la main, ou accepter l'avis avec sa raison).",
+      "Vous ne recevrez pas d'autre courriel pour cet avis ; son ticket reste ouvert jusqu'à ce qu'il disparaisse de l'audit.",
     ],
   },
   essai: {
