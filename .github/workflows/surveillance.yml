@@ -132,6 +132,12 @@ jobs:
         working-directory: src-tauri
         run: |
           mkdir -p ../alertes
+          # Les avis acceptés (src-tauri/.cargo/audit.toml) le sont parce que DNMAX se construit avec un
+          # compilateur stable : une chaîne nightly rendrait cette acceptation fausse.
+          if grep -q "nightly" ../rust-toolchain.toml; then
+            echo "::error::rust-toolchain.toml désigne une chaîne nightly : revoir les avis acceptés dans src-tauri/.cargo/audit.toml."
+            exit 1
+          fi
           # Sans couleurs : la sortie est recopiée dans le courriel d'alerte.
           if ! cargo audit --color never > ../sortie-enveloppe.txt 2>&1; then
             cat ../sortie-enveloppe.txt

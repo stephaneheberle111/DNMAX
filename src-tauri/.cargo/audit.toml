@@ -1,0 +1,13 @@
+# Avis de sécurité connus et acceptés, avec leur raison. Lu par `cargo audit`
+# (atelier « Surveillance »). Tout autre avis fait échouer la surveillance.
+
+[advisories]
+ignore = [
+    # curve25519-dalek 4.1.3, erreur d'arithmétique du chemin AVX-512 (2026-11-29).
+    # Ce chemin n'est compilé qu'avec un compilateur Rust « nightly » (build.rs de la
+    # bibliothèque) ; DNMAX est construit avec la version stable fixée par
+    # rust-toolchain.toml, et la surveillance refuse une chaîne nightly. Le correctif
+    # (5.1.0) demande une version de spake2 qui n'est pas encore publiée en stable :
+    # à retirer d'ici dès que spake2 suit. Voir DECISIONS.md, décision 21.
+    "RUSTSEC-2026-0620",
+]
