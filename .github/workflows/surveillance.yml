@@ -7,7 +7,14 @@ name: Surveillance
 #    ligne différait un jour de l'original (accès à l'hébergement compromis,
 #    dépôt interrompu), l'atelier échoue et GitHub prévient par courriel.
 # 2. Aucune faille connue n'a été publiée sur une dépendance livrée dans
-#    l'application, hors celles déjà acceptées (outils/audit-npm.ts).
+#    l'application, hors celles déjà acceptées (outils/audit-npm.ts,
+#    src-tauri/.cargo/audit.toml). Quand un avis paraît :
+#    - s'il existe une version compatible corrigée, l'atelier met la
+#      bibliothèque à jour, relance les contrôles de l'intégration continue,
+#      puis ouvre et fusionne lui-même la demande de fusion, sans alerte ;
+#    - sinon, il ouvre un ticket « avis-securite », échoue et alerte, ce
+#      jour-là seulement. Les jours suivants il reste vert, le ticket ouvert
+#      tenant lieu de rappel, et le referme quand l'avis disparaît.
 #
 # En cas d'échec, un courriel marqué urgent part vers l'adresse de contact si
 # les réglages d'envoi sont renseignés (Settings → Secrets and variables → Actions) :
@@ -96,56 +103,147 @@ jobs:
   dependances:
     name: Dépendances sans faille connue
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 45
+    # Seul job de l'atelier à écrire dans le dépôt : il pousse la branche d'une mise à jour vérifiée,
+    # la fusionne, et tient un ticket par avis resté sans correctif.
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ETIQUETTE: avis-securite
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "22.23.4"
-      - name: Bibliothèques de l'interface livrées dans l'application
-        run: |
-          mkdir -p alertes
-          # --omit=dev : ce qui part chez les enseignants. Les outils de développement sont listés à part, sans faire échouer.
-          npm audit --omit=dev --json > audit-livre.json || true
-          if ! node outils/verifier-audit-npm.ts < audit-livre.json > sortie-interface.txt 2>&1; then
-            cat sortie-interface.txt
-            sed 's/^::error:://' sortie-interface.txt > alertes/dependances-interface.txt
-            exit 1
-          fi
-          cat sortie-interface.txt
-      - name: Outils de développement (pour information)
-        if: ${{ !cancelled() }}
-        run: |
-          npm audit --json > audit-complet.json || true
-          node outils/verifier-audit-npm.ts < audit-complet.json || echo "::warning::Des outils de développement ont une alerte : voir ci-dessus. Ils ne sont pas livrés."
       - name: Outil d'audit Rust
-        if: ${{ !cancelled() }}
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: outil-audit
         with:
           path: ~/.cargo/bin/cargo-audit
           key: cargo-audit-0.23.0-${{ runner.os }}
-      - if: ${{ !cancelled() && steps.outil-audit.outputs.cache-hit != 'true' }}
+      - if: steps.outil-audit.outputs.cache-hit != 'true'
         run: cargo install cargo-audit --locked --version 0.23.0
-      - name: Bibliothèques de l'enveloppe de bureau
-        if: ${{ !cancelled() }}
-        working-directory: src-tauri
+      - name: Avis sur les bibliothèques livrées
+        id: avis
         run: |
-          mkdir -p ../alertes
           # Les avis acceptés (src-tauri/.cargo/audit.toml) le sont parce que DNMAX se construit avec un
           # compilateur stable : une chaîne nightly rendrait cette acceptation fausse.
-          if grep -q "nightly" ../rust-toolchain.toml; then
+          if grep -q "nightly" rust-toolchain.toml; then
             echo "::error::rust-toolchain.toml désigne une chaîne nightly : revoir les avis acceptés dans src-tauri/.cargo/audit.toml."
             exit 1
           fi
-          # Sans couleurs : la sortie est recopiée dans le courriel d'alerte.
-          if ! cargo audit --color never > ../sortie-enveloppe.txt 2>&1; then
-            cat ../sortie-enveloppe.txt
-            # Une faille trouvée laisse son identifiant ; une panne de l'outil (base injoignable) n'est pas une alerte.
-            if grep -q "RUSTSEC-" ../sortie-enveloppe.txt; then cp ../sortie-enveloppe.txt ../alertes/dependances-enveloppe.txt; fi
-            exit 1
+          # --omit=dev : ce qui part chez les enseignant·es. Un rapport illisible (base injoignable) fait
+          # échouer l'étape : ce n'est pas « aucun avis ».
+          npm audit --omit=dev --json > audit-npm.json || true
+          (cd src-tauri && cargo audit --json > ../audit-rust.json) || true
+          node outils/suivre-avis.ts lister audit-npm.json audit-rust.json > avis-avant.json
+          cp avis-avant.json avis-restants.json
+          jq -r '.[] | "\(.id) — \(.paquet) : \(.titre)"' avis-avant.json
+          echo "nombre=$(jq length avis-avant.json)" >> "$GITHUB_OUTPUT"
+      - name: Outils de développement (pour information)
+        run: |
+          npm audit --json > audit-complet.json || true
+          node outils/verifier-audit-npm.ts < audit-complet.json || echo "::warning::Des outils de développement ont une alerte : voir ci-dessus. Ils ne sont pas livrés."
+      - name: Mise à jour automatique
+        id: maj
+        if: steps.avis.outputs.nombre != '0'
+        run: |
+          # Chaque bibliothèque touchée est portée à sa dernière version compatible, sans rien installer.
+          if jq -e 'any(.[]; .origine == "interface")' avis-avant.json > /dev/null; then
+            npm audit fix --omit=dev --package-lock-only || true
           fi
-          cat ../sortie-enveloppe.txt
+          # Les noms viennent de la base d'avis : seuls ceux qui ont la forme d'un nom de bibliothèque sont passés à cargo.
+          for paquet in $(jq -r '.[] | select(.origine == "enveloppe") | .paquet | select(test("^[A-Za-z0-9_-]+$"))' avis-avant.json | sort -u); do
+            (cd src-tauri && cargo update -p "$paquet") || echo "::warning::$paquet : pas de mise à jour compatible."
+          done
+          npm audit --omit=dev --json > audit-npm.json || true
+          (cd src-tauri && cargo audit --json > ../audit-rust.json) || true
+          node outils/suivre-avis.ts lister audit-npm.json audit-rust.json > avis-apres.json
+          avant="$(jq length avis-avant.json)"; apres="$(jq length avis-apres.json)"
+          if git diff --quiet -- package-lock.json src-tauri/Cargo.lock || [ "$apres" -ge "$avant" ]; then
+            # Rien n'a changé, ou la mise à jour ne retire aucun avis : on ne garde rien.
+            git checkout -- package-lock.json src-tauri/Cargo.lock
+            echo "utile=non" >> "$GITHUB_OUTPUT"
+          else
+            echo "utile=oui" >> "$GITHUB_OUTPUT"
+            echo "La mise à jour retire $((avant - apres)) avis sur $avant."
+          fi
+      - name: Vérification de la mise à jour
+        id: verification
+        if: steps.maj.outputs.utile == 'oui'
+        run: |
+          # Une fusion faite par l'atelier ne déclenche pas l'intégration continue : les mêmes contrôles
+          # sont donc lancés ici, avant de pousser quoi que ce soit.
+          verifier() {
+            npm ci && npm run lint && npm run typecheck && npm test \
+              && outils/installer-bibliotheques-linux.sh \
+              && (cd src-tauri && cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked)
+          }
+          if verifier; then
+            echo "verte=oui" >> "$GITHUB_OUTPUT"
+            cp avis-apres.json avis-restants.json
+          else
+            echo "::warning::La mise à jour automatique ne passe pas les contrôles : elle est abandonnée, les avis restent à traiter à la main."
+            git checkout -- package-lock.json src-tauri/Cargo.lock
+            echo "verte=non" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Fusion de la mise à jour
+        if: steps.verification.outputs.verte == 'oui'
+        run: |
+          branche="fix/dependances-$(date -u +%Y-%m-%d)-${GITHUB_RUN_NUMBER}"
+          retires="$(jq -r --slurpfile apres avis-apres.json '[.[] | select(.id as $id | ($apres[0] | map(.id) | index($id)) | not)] | map("- \(.id) : \(.paquet) — \(.titre)") | join("\n")' avis-avant.json)"
+          git config user.name "Stéphane Héberlé"
+          git config user.email "contact@dnmax.fr"
+          git checkout -b "$branche"
+          git add package-lock.json src-tauri/Cargo.lock
+          git commit -m "Mettre à jour des bibliothèques après la publication d'avis de sécurité" \
+            -m "La surveillance quotidienne a relevé ces avis, tous corrigés par une version compatible :" -m "$retires" \
+            -m "Linter, typage et tests de l'interface et de l'enveloppe de bureau passent avec ces versions."
+          git push origin "$branche"
+          corps="$(printf 'Mise à jour faite par l’atelier « Surveillance » : chaque bibliothèque touchée par un avis de sécurité est portée à sa dernière version compatible.\n\n## Avis retirés\n\n%s\n\n## Vérifié\n\nLinter, typage et tests de l’interface ; format, clippy et tests de l’enveloppe de bureau, lancés par l’atelier avant la fusion.\n\n## À savoir\n\nLes postes installés gardent les anciennes versions jusqu’à la prochaine version publiée.' "$retires")"
+          numero="$(gh api "repos/$GITHUB_REPOSITORY/pulls" -f title="Mettre à jour des bibliothèques après la publication d'avis de sécurité" -f head="$branche" -f base=main -f body="$corps" --jq .number)"
+          gh api -X PUT "repos/$GITHUB_REPOSITORY/pulls/$numero/merge" -f merge_method=squash \
+            -f commit_title="Mettre à jour des bibliothèques après la publication d'avis de sécurité (#$numero)" -f commit_message="$retires"
+          gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$branche" || true
+          {
+            echo "### Mise à jour automatique fusionnée (demande #$numero)"
+            echo
+            echo "$retires"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Tickets des avis restants
+        run: |
+          mkdir -p alertes
+          # Un ticket par avis resté sans correctif : c'est lui qui dit qu'un avis a déjà été signalé.
+          gh api -X POST "repos/$GITHUB_REPOSITORY/labels" -f name="$ETIQUETTE" -f color=B45309 \
+            -f description="Avis de sécurité sur une bibliothèque, ouvert par la surveillance" > /dev/null 2>&1 || true
+          gh api "repos/$GITHUB_REPOSITORY/issues?state=open&labels=$ETIQUETTE&per_page=100" \
+            --jq '[.[] | select(has("pull_request") | not) | {number, title}]' > tickets.json
+          node outils/suivre-avis.ts trier avis-restants.json tickets.json > tri.json
+          for numero in $(jq -r '.resolus[]' tri.json); do
+            gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$numero/comments" -f body="L'avis n'apparaît plus dans l'audit : bibliothèque mise à jour, ou avis accepté. Ticket refermé par la surveillance." > /dev/null
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/$numero" -f state=closed -f state_reason=completed > /dev/null
+            echo "Ticket #$numero refermé."
+          done
+          jq -r '.connus[] | "::warning::\(.id) (\(.paquet)) attend toujours une décision : voir son ticket."' tri.json
+          nouveaux="$(jq '.nouveaux | length' tri.json)"
+          for rang in $(seq 0 $((nouveaux - 1))); do
+            id="$(jq -r ".nouveaux[$rang].id" tri.json)"; paquet="$(jq -r ".nouveaux[$rang].paquet" tri.json)"
+            titre="$(jq -r ".nouveaux[$rang].titre" tri.json)"; origine="$(jq -r ".nouveaux[$rang].origine" tri.json)"
+            if [ "$origine" = "enveloppe" ]; then
+              lien="https://rustsec.org/advisories/$id"; accepter="\`src-tauri/.cargo/audit.toml\`"
+            else
+              lien="https://github.com/advisories/$id"; accepter="\`ALERTES_ADMISES\` dans \`outils/audit-npm.ts\`"
+            fi
+            corps="$(printf 'La surveillance a relevé un avis de sécurité sur une bibliothèque livrée dans DNMAX, que la mise à jour automatique n’a pas pu retirer (pas de version compatible corrigée, ou contrôles en échec).\n\n- **Bibliothèque** : `%s`\n- **Avis** : %s\n- **Détail** : %s\n\n## Que faire\n\n1. Lire l’avis et juger s’il touche l’usage que DNMAX fait de cette bibliothèque.\n2. Si oui : mettre la bibliothèque à jour (version majeure, remplacement), puis publier une version.\n3. Si non : l’accepter dans %s, avec sa raison.\n\nCe ticket se referme de lui-même quand l’avis disparaît de l’audit.' "$paquet" "$titre" "$lien" "$accepter")"
+            numero="$(gh api -X POST "repos/$GITHUB_REPOSITORY/issues" -f title="Avis de sécurité $id : $paquet" -f body="$corps" -f "labels[]=$ETIQUETTE" --jq .number)"
+            echo "$id — $paquet : $titre (ticket #$numero, $lien)" >> alertes/dependances.txt
+            echo "::error::$id ($paquet) : nouvel avis sans correctif automatique, ticket #$numero."
+          done
+          # L'atelier n'échoue, et le courriel ne part, que le jour où un avis apparaît.
+          [ "$nouveaux" -eq 0 ]
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
