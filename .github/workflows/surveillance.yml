@@ -12,9 +12,10 @@ name: Surveillance
 #    - s'il existe une version compatible corrigée, l'atelier met la
 #      bibliothèque à jour, relance les contrôles de l'intégration continue,
 #      puis ouvre et fusionne lui-même la demande de fusion, sans alerte ;
-#    - sinon, il ouvre un ticket « avis-securite », échoue et alerte, ce
-#      jour-là seulement. Les jours suivants il reste vert, le ticket ouvert
-#      tenant lieu de rappel, et le referme quand l'avis disparaît.
+#    - sinon, ou si la fusion échoue, il ouvre un ticket « avis-securite »,
+#      échoue et alerte, ce jour-là seulement. Les jours suivants il reste
+#      vert, le ticket ouvert tenant lieu de rappel, et le referme quand
+#      l'avis disparaît.
 #
 # En cas d'échec, un courriel marqué urgent part vers l'adresse de contact si
 # les réglages d'envoi sont renseignés (Settings → Secrets and variables → Actions) :
@@ -184,7 +185,6 @@ jobs:
           }
           if verifier; then
             echo "verte=oui" >> "$GITHUB_OUTPUT"
-            cp avis-apres.json avis-restants.json
           else
             echo "::warning::La mise à jour automatique ne passe pas les contrôles : elle est abandonnée, les avis restent à traiter à la main."
             git checkout -- package-lock.json src-tauri/Cargo.lock
@@ -208,12 +208,17 @@ jobs:
           gh api -X PUT "repos/$GITHUB_REPOSITORY/pulls/$numero/merge" -f merge_method=squash \
             -f commit_title="Mettre à jour des bibliothèques après la publication d'avis de sécurité (#$numero)" -f commit_message="$retires"
           gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$branche" || true
+          # Les avis retirés ne sont tenus pour traités qu'une fois la fusion faite : si elle échoue
+          # (demande refusée par un réglage du dépôt, conflit), l'étape suivante leur ouvre un ticket.
+          cp avis-apres.json avis-restants.json
           {
             echo "### Mise à jour automatique fusionnée (demande #$numero)"
             echo
             echo "$retires"
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Tickets des avis restants
+        # Aussi après l'échec de la fusion : sinon les avis ne seraient signalés par aucun ticket.
+        if: ${{ !cancelled() && steps.avis.outcome == 'success' }}
         run: |
           mkdir -p alertes
           # Un ticket par avis resté sans correctif : c'est lui qui dit qu'un avis a déjà été signalé.
@@ -237,7 +242,7 @@ jobs:
             else
               lien="https://github.com/advisories/$id"; accepter="\`ALERTES_ADMISES\` dans \`outils/audit-npm.ts\`"
             fi
-            corps="$(printf 'La surveillance a relevé un avis de sécurité sur une bibliothèque livrée dans DNMAX, que la mise à jour automatique n’a pas pu retirer (pas de version compatible corrigée, ou contrôles en échec).\n\n- **Bibliothèque** : `%s`\n- **Avis** : %s\n- **Détail** : %s\n\n## Que faire\n\n1. Lire l’avis et juger s’il touche l’usage que DNMAX fait de cette bibliothèque.\n2. Si oui : mettre la bibliothèque à jour (version majeure, remplacement), puis publier une version.\n3. Si non : l’accepter dans %s, avec sa raison.\n\nCe ticket se referme de lui-même quand l’avis disparaît de l’audit.' "$paquet" "$titre" "$lien" "$accepter")"
+            corps="$(printf 'La surveillance a relevé un avis de sécurité sur une bibliothèque livrée dans DNMAX, que la mise à jour automatique n’a pas pu retirer (pas de version compatible corrigée, contrôles en échec, ou fusion impossible).\n\n- **Bibliothèque** : `%s`\n- **Avis** : %s\n- **Détail** : %s\n\n## Que faire\n\n1. Lire l’avis et juger s’il touche l’usage que DNMAX fait de cette bibliothèque.\n2. Si oui : mettre la bibliothèque à jour (version majeure, remplacement), puis publier une version.\n3. Si non : l’accepter dans %s, avec sa raison.\n\nCe ticket se referme de lui-même quand l’avis disparaît de l’audit.' "$paquet" "$titre" "$lien" "$accepter")"
             numero="$(gh api -X POST "repos/$GITHUB_REPOSITORY/issues" -f title="Avis de sécurité $id : $paquet" -f body="$corps" -f "labels[]=$ETIQUETTE" --jq .number)"
             echo "$id — $paquet : $titre (ticket #$numero, $lien)" >> alertes/dependances.txt
             echo "::error::$id ($paquet) : nouvel avis sans correctif automatique, ticket #$numero."
